@@ -97,6 +97,14 @@
           <div id="status-message" class="status-message">Ready to organize.</div>
         </section>
 
+        <section id="questions-panel" class="card questions-panel" hidden>
+          <div class="panel-header">
+            <h2>Organization Preference</h2>
+            <span id="question-count-pill" class="pill">Question</span>
+          </div>
+          <div id="questions-list" class="questions-list"></div>
+        </section>
+
         <section id="approvals-panel" class="card approvals-panel" hidden>
           <div class="panel-header">
             <h2>Approval Required — Confidential File Move</h2>
@@ -126,6 +134,11 @@
               <h3>Flatten &amp; Cleanup</h3>
               <div id="flatten-summary" class="flatten-summary empty-state">Waiting to run...</div>
               <ul id="flatten-log" class="flatten-log" hidden></ul>
+            </div>
+
+            <div class="subpanel">
+              <h3>Memory &amp; Preferences</h3>
+              <div id="memory-list" class="memory-list empty-state">No saved preferences recalled or created yet.</div>
             </div>
 
             <div class="subpanel">

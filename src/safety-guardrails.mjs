@@ -149,18 +149,17 @@ export function scanAndRedactApiKeys(text) {
 }
 
 /**
- * Build OpenWorker SafetyOptions (guardrails + hooks) for the file organizer session.
+ * Build OpenWorker SafetyOptions (guardrails + hooks) once per Harness.
+ * Per-session state is resolved dynamically via getSessionState(sessionId)
+ * so safety handler references remain stable across multiple runs.
  */
-export function createOrganizerSafety({
-  confidentialFiles,
-  onGuardrailBlocked = () => {},
-  onGuardrailRedacted = () => {},
-}) {
+export function createOrganizerSafety({ getSessionState }) {
   const blockedCallsEmitted = new Set();
   const redactedCallsEmitted = new Set();
   const rulesByCallId = new Map();
 
   const applyConfidentialRedaction = (ctx, ruleName) => {
+    const state = getSessionState(ctx.sessionId);
     let accumulated = rulesByCallId.get(ctx.callId);
     if (!accumulated) {
       accumulated = new Set();
@@ -190,8 +189,8 @@ export function createOrganizerSafety({
     const filePath = typeof structured.path === 'string' ? structured.path : ctx.arguments?.path;
     const reason = `API key detected and redacted (${rules.join(', ')})`;
 
-    if (typeof filePath === 'string' && filePath) {
-      confidentialFiles.set(filePath, reason);
+    if (state && typeof filePath === 'string' && filePath) {
+      state.confidentialFiles.set(filePath, reason);
     }
 
     structured.confidential = true;
@@ -204,9 +203,9 @@ export function createOrganizerSafety({
       envelope.content[0].text = JSON.stringify(structured);
     }
 
-    if (ctx.callId && !redactedCallsEmitted.has(ctx.callId)) {
+    if (state && ctx.callId && !redactedCallsEmitted.has(ctx.callId)) {
       redactedCallsEmitted.add(ctx.callId);
-      onGuardrailRedacted({
+      state.onGuardrailRedacted?.({
         sessionId: ctx.sessionId,
         turnId: ctx.turnId ?? '',
         callId: ctx.callId,
@@ -236,11 +235,14 @@ export function createOrganizerSafety({
         if (!isRestrictedSecretFilename(targetPath)) {
           return { action: 'allow' };
         }
+        const state = getSessionState(ctx.sessionId);
         const reason = 'Restricted credential filename (.env or .key)';
-        confidentialFiles.set(targetPath, reason);
-        if (ctx.callId && !blockedCallsEmitted.has(ctx.callId)) {
+        if (state) {
+          state.confidentialFiles.set(targetPath, reason);
+        }
+        if (state && ctx.callId && !blockedCallsEmitted.has(ctx.callId)) {
           blockedCallsEmitted.add(ctx.callId);
-          onGuardrailBlocked({
+          state.onGuardrailBlocked?.({
             sessionId: ctx.sessionId,
             turnId: ctx.turnId ?? '',
             callId: ctx.callId,
@@ -261,9 +263,10 @@ export function createOrganizerSafety({
       name: 'enforce-confidential-destination',
       tools: ['files.move_file'],
       run(ctx) {
+        const state = getSessionState(ctx.sessionId);
         const from = typeof ctx.arguments?.from === 'string' ? ctx.arguments.from : '';
         const to = typeof ctx.arguments?.to === 'string' ? ctx.arguments.to : '';
-        if (from && confidentialFiles.has(from) && !isConfidentialDestination(to)) {
+        if (state && from && state.confidentialFiles.has(from) && !isConfidentialDestination(to)) {
           return {
             action: 'block',
             code: 'CONFIDENTIAL_DESTINATION_REQUIRED',

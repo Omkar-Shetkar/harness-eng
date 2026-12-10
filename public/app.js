@@ -26,6 +26,10 @@ const folderTree = document.getElementById('folder-tree');
 const approvalsPanel = document.getElementById('approvals-panel');
 const approvalsList = document.getElementById('approvals-list');
 const approvalCountPill = document.getElementById('approval-count-pill');
+const questionsPanel = document.getElementById('questions-panel');
+const questionsList = document.getElementById('questions-list');
+const questionCountPill = document.getElementById('question-count-pill');
+const memoryList = document.getElementById('memory-list');
 
 let configData = null;
 let activeEventSource = null;
@@ -33,10 +37,14 @@ let activeJobId = null;
 let inspectTimer = null;
 const toolCallCards = new Map();
 const approvalCards = new Map();
+const questionCards = new Map();
+const memoryItems = new Map();
 let totalInputTokens = 0;
 let totalOutputTokens = 0;
 
 function actionKind(toolName) {
+  if (toolName.startsWith('memory_')) return 'memory';
+  if (toolName === 'ask_user') return 'question';
   if (toolName.includes('list') || toolName.includes('read')) return 'read';
   if (toolName.includes('create')) return 'create';
   if (toolName.includes('delete')) return 'delete';
@@ -96,6 +104,14 @@ function resetRunUI() {
   approvalCards.clear();
   approvalsList.innerHTML = '';
   approvalsPanel.hidden = true;
+
+  questionCards.clear();
+  questionsList.innerHTML = '';
+  questionsPanel.hidden = true;
+
+  memoryItems.clear();
+  memoryList.className = 'memory-list empty-state';
+  memoryList.textContent = 'Checking saved preferences...';
 }
 
 function updateApprovalHeader() {
@@ -190,8 +206,144 @@ function resolveApprovalCard(evt) {
   updateApprovalHeader();
 }
 
+function updateQuestionHeader() {
+  const pendingCount = [...questionCards.values()].filter((c) => c.card.dataset.state === 'pending').length;
+  questionCountPill.textContent = pendingCount > 0 ? `${pendingCount} unanswered` : 'Answered';
+  questionCountPill.className = pendingCount > 0 ? 'pill' : 'pill muted';
+}
+
+function addQuestionCard(evt) {
+  questionsPanel.hidden = false;
+  if (questionCards.has(evt.interactionId)) return;
+
+  const card = document.createElement('div');
+  card.className = 'question-card';
+  card.dataset.state = 'pending';
+
+  const top = document.createElement('div');
+  top.className = 'approval-top';
+
+  const qText = document.createElement('div');
+  qText.className = 'question-text';
+  qText.textContent = evt.question || 'Choose an organization preference:';
+
+  const stateBadge = document.createElement('span');
+  stateBadge.className = 'tool-status running';
+  stateBadge.textContent = 'awaiting answer';
+
+  top.append(qText, stateBadge);
+
+  const optionsWrap = document.createElement('div');
+  optionsWrap.className = 'question-options';
+
+  const buttons = [];
+  const options = Array.isArray(evt.options) ? evt.options : [];
+
+  const submitAnswer = async (answer, clickedBtn) => {
+    if (!activeJobId) return;
+    for (const btn of buttons) btn.disabled = true;
+    try {
+      const res = await fetch(`/api/organize/${encodeURIComponent(activeJobId)}/answer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ interactionId: evt.interactionId, answer }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || 'Failed to submit answer');
+      }
+      clickedBtn.classList.add('selected');
+    } catch (err) {
+      showError(err.message);
+      for (const btn of buttons) btn.disabled = false;
+    }
+  };
+
+  for (const opt of options) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'option-btn';
+    btn.textContent = opt;
+    btn.addEventListener('click', () => void submitAnswer(opt, btn));
+    buttons.push(btn);
+    optionsWrap.appendChild(btn);
+  }
+
+  card.append(top, optionsWrap);
+  questionsList.appendChild(card);
+
+  questionCards.set(evt.interactionId, { card, stateBadge, buttons });
+  updateQuestionHeader();
+}
+
+function resolveQuestionCard(evt) {
+  const entry = questionCards.get(evt.interactionId);
+  if (!entry) return;
+  entry.card.dataset.state = 'answered';
+  entry.stateBadge.textContent = 'answered';
+  entry.stateBadge.className = 'tool-status completed';
+  for (const btn of entry.buttons) {
+    btn.disabled = true;
+    if (btn.textContent === evt.answer) {
+      btn.classList.add('selected');
+    }
+  }
+  updateQuestionHeader();
+}
+
+function renderMemoryItems() {
+  memoryList.innerHTML = '';
+  if (memoryItems.size === 0) {
+    memoryList.className = 'memory-list empty-state';
+    memoryList.textContent = 'No saved preferences in memory yet.';
+    return;
+  }
+  memoryList.className = 'memory-list';
+  for (const item of memoryItems.values()) {
+    const box = document.createElement('div');
+    box.className = 'memory-item';
+
+    const head = document.createElement('div');
+    head.className = 'memory-item-head';
+    const summaryEl = document.createElement('span');
+    summaryEl.textContent = item.summary || 'Preference';
+    const badgeEl = document.createElement('span');
+    badgeEl.className = 'pill muted';
+    badgeEl.textContent = item.badge || 'memory';
+    head.append(summaryEl, badgeEl);
+
+    const body = document.createElement('div');
+    body.className = 'memory-item-body';
+    body.textContent = item.content || item.excerpt || '';
+
+    box.append(head, body);
+    memoryList.appendChild(box);
+  }
+}
+
+function handleMemoryEvent(evt) {
+  if (evt.action === 'recalled' && Array.isArray(evt.memories)) {
+    for (const mem of evt.memories) {
+      memoryItems.set(mem.id, { ...mem, badge: 'recalled' });
+    }
+  } else if ((evt.action === 'saved' || evt.action === 'updated') && evt.memory) {
+    memoryItems.set(evt.memory.id, { ...evt.memory, badge: evt.action });
+  }
+  renderMemoryItems();
+}
+
 function summarizeResult(toolName, result) {
   if (!result || typeof result !== 'object') return '';
+  if (toolName === 'ask_user') {
+    return result.autoAnswered ? `Auto-applied: ${result.answer}` : `User chose: "${result.answer}"`;
+  }
+  if (toolName === 'memory_search' && Array.isArray(result.memories)) {
+    if (result.memories.length === 0) return 'No saved preferences found in memory.';
+    return `Recalled ${result.memories.length} preference(s): ${result.memories.map((m) => m.summary).join('; ')}`;
+  }
+  if ((toolName === 'memory_remember' || toolName === 'memory_update') && result.memory) {
+    return `Saved preference: "${result.memory.summary}" — ${result.memory.content}`;
+  }
   if (toolName === 'files.list_directory' && Array.isArray(result.entries)) {
     const names = result.entries.slice(0, 8).map((e) => (e.type === 'directory' ? `${e.name}/` : e.name));
     const more = result.entries.length > 8 ? ` (+${result.entries.length - 8} more)` : '';
@@ -491,7 +643,12 @@ form.addEventListener('submit', async (event) => {
           statusMessage.textContent = evt.message || evt.phase;
           if (evt.phase === 'flatten') {
             stepFlatten.dataset.state = 'active';
-          } else if (evt.phase === 'organizing' || evt.phase === 'verifying' || evt.phase === 'awaiting_approval') {
+          } else if (
+            evt.phase === 'organizing' ||
+            evt.phase === 'verifying' ||
+            evt.phase === 'awaiting_approval' ||
+            evt.phase === 'awaiting_question'
+          ) {
             stepFlatten.dataset.state = 'done';
             stepAgent.dataset.state = 'active';
           } else if (evt.phase === 'completed') {
@@ -499,6 +656,18 @@ form.addEventListener('submit', async (event) => {
             stepAgent.dataset.state = 'done';
             stepDone.dataset.state = 'done';
           }
+          break;
+
+        case 'question_required':
+          addQuestionCard(evt);
+          break;
+
+        case 'question_resolved':
+          resolveQuestionCard(evt);
+          break;
+
+        case 'memory_event':
+          handleMemoryEvent(evt);
           break;
 
         case 'approval_required':

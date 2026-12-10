@@ -226,6 +226,7 @@ export function createApp({ stateDir = join(PROJECT_ROOT, '.openworker-state'), 
           events: [],
           clients: new Set(),
           pendingApprovals: new Map(),
+          pendingQuestions: new Map(),
           cancelFn: null,
         };
         jobs.set(jobId, job);
@@ -264,6 +265,22 @@ export function createApp({ stateDir = join(PROJECT_ROOT, '.openworker-state'), 
             });
           });
 
+        const requestQuestion = ({ interactionId, question, options }) =>
+          new Promise((resolveQuestion) => {
+            job.pendingQuestions.set(interactionId, {
+              resolve: (answer) => {
+                job.pendingQuestions.delete(interactionId);
+                resolveQuestion(answer);
+              },
+            });
+            pushEvent({
+              type: 'question_required',
+              interactionId,
+              question,
+              options,
+            });
+          });
+
         void (async () => {
           try {
             await runtime.organize({
@@ -275,6 +292,7 @@ export function createApp({ stateDir = join(PROJECT_ROOT, '.openworker-state'), 
               api,
               emit: pushEvent,
               requestApproval,
+              requestQuestion,
               registerCancel: (fn) => {
                 job.cancelFn = fn;
               },
@@ -289,6 +307,10 @@ export function createApp({ stateDir = join(PROJECT_ROOT, '.openworker-state'), 
               pending.resolve(false);
             }
             job.pendingApprovals.clear();
+            for (const pending of job.pendingQuestions.values()) {
+              pending.resolve('');
+            }
+            job.pendingQuestions.clear();
             job.active = false;
             job.finished = true;
           }
@@ -360,6 +382,41 @@ export function createApp({ stateDir = join(PROJECT_ROOT, '.openworker-state'), 
         return;
       }
 
+      const answerMatch = pathname.match(/^\/api\/organize\/([^/]+)\/answer$/);
+      if (req.method === 'POST' && answerMatch) {
+        const job = jobs.get(answerMatch[1]);
+        if (!job) {
+          sendJson(res, 404, { error: 'Job not found' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const interactionId = typeof body.interactionId === 'string' ? body.interactionId : '';
+        const answer = typeof body.answer === 'string' ? body.answer.trim() : '';
+        if (!answer) {
+          sendJson(res, 400, { error: 'Please select or enter an answer' });
+          return;
+        }
+        const pending = job.pendingQuestions.get(interactionId);
+        if (!pending) {
+          sendJson(res, 404, { error: 'Pending question not found or already answered' });
+          return;
+        }
+        pending.resolve(answer);
+        const entry = {
+          type: 'question_resolved',
+          interactionId,
+          answer,
+          ts: Date.now(),
+        };
+        job.events.push(entry);
+        const frame = `data: ${JSON.stringify(entry)}\n\n`;
+        for (const clientRes of job.clients) {
+          clientRes.write(frame);
+        }
+        sendJson(res, 200, { ok: true, answer });
+        return;
+      }
+
       const cancelMatch = pathname.match(/^\/api\/organize\/([^/]+)\/cancel$/);
       if (req.method === 'POST' && cancelMatch) {
         const job = jobs.get(cancelMatch[1]);
@@ -371,6 +428,10 @@ export function createApp({ stateDir = join(PROJECT_ROOT, '.openworker-state'), 
           pending.resolve(false);
         }
         job.pendingApprovals.clear();
+        for (const pending of job.pendingQuestions.values()) {
+          pending.resolve('');
+        }
+        job.pendingQuestions.clear();
         if (job.cancelFn) {
           await job.cancelFn();
         }
