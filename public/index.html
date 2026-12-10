@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OpenWorker File Organizer</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="page">
+      <header class="header">
+        <div class="header-title">
+          <span class="badge">OpenWorker Harness SDK</span>
+          <h1>Local File Organizer</h1>
+        </div>
+        <p class="subtitle">
+          Flattens nested subdirectories, deletes empty folders, then uses an OpenWorker agent with scoped file tools to inspect and sort every file into subfolders.
+        </p>
+      </header>
+
+      <main class="layout">
+        <section class="card controls-card">
+          <form id="organize-form" class="form">
+            <div class="field-group">
+              <div class="field-header">
+                <label for="directory-input">Target Directory</label>
+                <button type="button" id="sample-btn" class="ghost-btn" title="Create a temporary folder with sample files to test safely">
+                  Create Sample Folder
+                </button>
+              </div>
+              <div class="input-row">
+                <input
+                  id="directory-input"
+                  name="directory"
+                  type="text"
+                  value="Downloads/"
+                  placeholder="Downloads/"
+                  autocomplete="off"
+                  spellcheck="false"
+                  required
+                />
+                <button type="submit" id="organize-btn" class="primary-btn">Organize</button>
+                <button type="button" id="stop-btn" class="danger-btn" hidden>Stop</button>
+              </div>
+              <div id="inspect-status" class="inspect-status">Checking directory...</div>
+            </div>
+
+            <details class="model-settings" id="model-settings">
+              <summary>
+                <span>Model &amp; Provider</span>
+                <span id="model-summary-pill" class="pill muted">Loading...</span>
+              </summary>
+              <div class="model-grid">
+                <div class="field">
+                  <label for="provider-select">Provider</label>
+                  <select id="provider-select" name="providerId"></select>
+                </div>
+                <div class="field">
+                  <label for="model-input">Model ID</label>
+                  <input id="model-input" name="modelId" type="text" autocomplete="off" spellcheck="false" />
+                </div>
+                <div class="field" id="apikey-field">
+                  <label for="apikey-input">
+                    API Key
+                    <span id="env-key-hint" class="hint"></span>
+                  </label>
+                  <input
+                    id="apikey-input"
+                    name="apiKey"
+                    type="password"
+                    placeholder="Optional if set in environment / ~/.env"
+                    autocomplete="off"
+                  />
+                </div>
+              </div>
+            </details>
+          </form>
+
+          <div id="error-banner" class="error-banner" hidden></div>
+        </section>
+
+        <section class="status-bar card" id="status-bar">
+          <div class="phase-steps">
+            <div class="step" id="step-flatten" data-state="idle">
+              <span class="step-dot"></span>
+              <span>1. Flatten &amp; Clean Subdirs</span>
+            </div>
+            <div class="step" id="step-agent" data-state="idle">
+              <span class="step-dot"></span>
+              <span>2. Agent Inspect &amp; Organize</span>
+            </div>
+            <div class="step" id="step-done" data-state="idle">
+              <span class="step-dot"></span>
+              <span>3. Complete</span>
+            </div>
+          </div>
+          <div id="status-message" class="status-message">Ready to organize.</div>
+        </section>
+
+        <div class="columns">
+          <section class="card panel">
+            <div class="panel-header">
+              <h2>Agent Tool Calls</h2>
+              <span id="tool-count-pill" class="pill">0 calls</span>
+            </div>
+            <div id="tool-calls-list" class="tool-calls-list">
+              <div class="empty-state">Tool calls will stream here once the agent starts inspecting and organizing files.</div>
+            </div>
+          </section>
+
+          <section class="card panel">
+            <div class="panel-header">
+              <h2>Phase Log &amp; Result</h2>
+              <span id="usage-pill" class="pill muted" hidden></span>
+            </div>
+
+            <div class="subpanel">
+              <h3>Flatten &amp; Cleanup</h3>
+              <div id="flatten-summary" class="flatten-summary empty-state">Waiting to run...</div>
+              <ul id="flatten-log" class="flatten-log" hidden></ul>
+            </div>
+
+            <div class="subpanel">
+              <h3>Agent Summary</h3>
+              <pre id="assistant-text" class="assistant-text empty-state">No output yet.</pre>
+            </div>
+
+            <div class="subpanel">
+              <h3>Organized Folders</h3>
+              <div id="folder-tree" class="folder-tree empty-state">Folder structure will appear after completion.</div>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
