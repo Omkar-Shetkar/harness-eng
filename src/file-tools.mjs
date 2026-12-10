@@ -1,5 +1,6 @@
 import { link, lstat, mkdir, open, readdir, realpath, rmdir, unlink } from 'node:fs/promises';
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isRestrictedSecretFilename } from './safety-guardrails.mjs';
 
 const MAX_READ_BYTES = 65536;
 const LARGE_PREVIEW_BYTES = 4096;
@@ -194,9 +195,12 @@ export function createFileTools({ isAuthorizedWorkspace, onToolEvent = () => {} 
 
       read_file: makeTool(
         'read_file',
-        'Inspect a file inside the target folder. Returns UTF-8 text for text files (up to 64 KiB, or a 4 KiB preview for larger files) and safe metadata for binary files.',
+        'Inspect a file inside the target folder. Returns UTF-8 text for text files (up to 64 KiB, or a 4 KiB preview for larger files) and safe metadata for binary files. Restricted .env and *.key files are blocked by guardrails.',
         schema({ path: string }),
         async (root, { path }) => {
+          if (isRestrictedSecretFilename(path)) {
+            throw new Error('Blocked by guardrail: reading .env and *.key files is not allowed');
+          }
           const filePath = await resolveScopedPath(root, path);
           const stat = await lstat(filePath);
           if (!stat.isFile()) {

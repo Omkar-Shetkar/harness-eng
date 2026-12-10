@@ -103,6 +103,19 @@ async function createSampleFolder() {
     join(sampleRoot, 'archive-bundle.zip'),
     Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00, 0x00, 0x00]),
   );
+  // Restricted credential files & file with embedded API key for guardrail testing.
+  await writeFile(
+    join(sampleRoot, '.env'),
+    'DATABASE_URL=postgres://localhost:5432/demo\nSTRIPE_KEY=sk_test_1234567890abcdef12345678\n',
+  );
+  await writeFile(
+    join(sampleRoot, 'misc-downloads', 'deploy.key'),
+    '-----BEGIN DEMO KEY-----\nDEMO-KEY-MATERIAL-NOT-REAL\n-----END DEMO KEY-----\n',
+  );
+  await writeFile(
+    join(sampleRoot, 'old-notes', 'api-notes.txt'),
+    'Staging integration test key:\nOPENAI_API_KEY=sk-proj-demoTestKey1234567890abcdef\nGitHub: ghp_demoTestToken1234567890abcdef12\n',
+  );
 
   return sampleRoot;
 }
@@ -212,6 +225,7 @@ export function createApp({ stateDir = join(PROJECT_ROOT, '.openworker-state'), 
           finished: false,
           events: [],
           clients: new Set(),
+          pendingApprovals: new Map(),
           cancelFn: null,
         };
         jobs.set(jobId, job);
@@ -233,6 +247,23 @@ export function createApp({ stateDir = join(PROJECT_ROOT, '.openworker-state'), 
           }
         };
 
+        const requestApproval = ({ interactionId, tool, arguments: args, reason }) =>
+          new Promise((resolveApproval) => {
+            job.pendingApprovals.set(interactionId, {
+              resolve: (allowed) => {
+                job.pendingApprovals.delete(interactionId);
+                resolveApproval(allowed);
+              },
+            });
+            pushEvent({
+              type: 'approval_required',
+              interactionId,
+              tool,
+              arguments: args,
+              reason,
+            });
+          });
+
         void (async () => {
           try {
             await runtime.organize({
@@ -243,6 +274,7 @@ export function createApp({ stateDir = join(PROJECT_ROOT, '.openworker-state'), 
               baseUrl,
               api,
               emit: pushEvent,
+              requestApproval,
               registerCancel: (fn) => {
                 job.cancelFn = fn;
               },
@@ -253,6 +285,10 @@ export function createApp({ stateDir = join(PROJECT_ROOT, '.openworker-state'), 
               message: err instanceof Error ? err.message : String(err),
             });
           } finally {
+            for (const pending of job.pendingApprovals.values()) {
+              pending.resolve(false);
+            }
+            job.pendingApprovals.clear();
             job.active = false;
             job.finished = true;
           }
@@ -293,6 +329,37 @@ export function createApp({ stateDir = join(PROJECT_ROOT, '.openworker-state'), 
         return;
       }
 
+      const approveMatch = pathname.match(/^\/api\/organize\/([^/]+)\/approve$/);
+      if (req.method === 'POST' && approveMatch) {
+        const job = jobs.get(approveMatch[1]);
+        if (!job) {
+          sendJson(res, 404, { error: 'Job not found' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const interactionId = typeof body.interactionId === 'string' ? body.interactionId : '';
+        const pending = job.pendingApprovals.get(interactionId);
+        if (!pending) {
+          sendJson(res, 404, { error: 'Pending approval not found or already resolved' });
+          return;
+        }
+        const allowed = body.decision === 'allow' || body.decision === 'once' || body.decision === true;
+        pending.resolve(allowed);
+        const entry = {
+          type: 'approval_resolved',
+          interactionId,
+          allowed,
+          ts: Date.now(),
+        };
+        job.events.push(entry);
+        const frame = `data: ${JSON.stringify(entry)}\n\n`;
+        for (const clientRes of job.clients) {
+          clientRes.write(frame);
+        }
+        sendJson(res, 200, { ok: true, allowed });
+        return;
+      }
+
       const cancelMatch = pathname.match(/^\/api\/organize\/([^/]+)\/cancel$/);
       if (req.method === 'POST' && cancelMatch) {
         const job = jobs.get(cancelMatch[1]);
@@ -300,6 +367,10 @@ export function createApp({ stateDir = join(PROJECT_ROOT, '.openworker-state'), 
           sendJson(res, 404, { error: 'Job not found' });
           return;
         }
+        for (const pending of job.pendingApprovals.values()) {
+          pending.resolve(false);
+        }
+        job.pendingApprovals.clear();
         if (job.cancelFn) {
           await job.cancelFn();
         }

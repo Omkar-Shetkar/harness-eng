@@ -10,6 +10,11 @@ import {
   resolveTargetDirectory,
 } from '../src/file-ops.mjs';
 import { createFileTools } from '../src/file-tools.mjs';
+import {
+  isConfidentialDestination,
+  isRestrictedSecretFilename,
+  scanAndRedactApiKeys,
+} from '../src/safety-guardrails.mjs';
 
 test('flattenAndCleanDirectory flattens nested files without overwriting duplicates and deletes empty subdirs', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'ow-flatten-test-'));
@@ -96,6 +101,12 @@ test('createFileTools enforces path confinement, non-overwrite moves, and binary
     await tools.move_file.execute({ from: 'hello.txt', to: 'Docs/hello.txt' }, ctx);
     assert.equal(await readFile(join(dir, 'Docs', 'hello.txt'), 'utf8'), 'hello world');
 
+    // Restricted .env and *.key files rejected by read_file defense-in-depth
+    await writeFile(join(dir, '.env'), 'SECRET=123');
+    await writeFile(join(dir, 'prod.key'), 'KEYDATA');
+    await assert.rejects(() => tools.read_file.execute({ path: '.env' }, ctx), /guardrail/i);
+    await assert.rejects(() => tools.read_file.execute({ path: 'prod.key' }, ctx), /guardrail/i);
+
     // Non-overwriting check
     await writeFile(join(dir, 'hello.txt'), 'second copy');
     await assert.rejects(() => tools.move_file.execute({ from: 'hello.txt', to: 'Docs/hello.txt' }, ctx));
@@ -105,4 +116,43 @@ test('createFileTools enforces path confinement, non-overwrite moves, and binary
     await rm(dir, { recursive: true, force: true });
     await rm(outside, { recursive: true, force: true });
   }
+});
+
+test('safety guardrails detect secret filenames, confidential destinations, and redact API keys', () => {
+  assert.equal(isRestrictedSecretFilename('.env'), true);
+  assert.equal(isRestrictedSecretFilename('.env (1)'), true);
+  assert.equal(isRestrictedSecretFilename('sub/server.key'), true);
+  assert.equal(isRestrictedSecretFilename('notes.txt'), false);
+
+  assert.equal(isConfidentialDestination('Confidential/.env'), true);
+  assert.equal(isConfidentialDestination('confidential/secret.txt'), true);
+  assert.equal(isConfidentialDestination('Documents/notes.txt'), false);
+
+  const sample = [
+    'openai: sk-proj-abcdefghijklmnopqrstuvwxyz123456',
+    'anthropic: sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456',
+    'google: AIzaSyDummyTestKey1234567890abcdefghijk',
+    'aws: AKIAIOSFODNN7EXAMPLE',
+    'github: ghp_1234567890abcdefghijklmnopqr',
+    'custom: api_key="my_custom_secret_token_98765"',
+  ].join('\n');
+
+  const scanned = scanAndRedactApiKeys(sample);
+  assert.equal(scanned.hasSecrets, true);
+  assert.ok(scanned.detectedRules.includes('openai-api-key'));
+  assert.ok(scanned.detectedRules.includes('anthropic-api-key'));
+  assert.ok(scanned.detectedRules.includes('google-api-key'));
+  assert.ok(scanned.detectedRules.includes('aws-access-key'));
+  assert.ok(scanned.detectedRules.includes('github-token'));
+  assert.ok(scanned.detectedRules.includes('labeled-secret-quoted'));
+  assert.equal(scanned.redactedText.includes('sk-proj-'), false);
+  assert.equal(scanned.redactedText.includes('sk-ant-'), false);
+  assert.equal(scanned.redactedText.includes('AIzaSy'), false);
+  assert.equal(scanned.redactedText.includes('AKIAIOSFODNN7EXAMPLE'), false);
+  assert.equal(scanned.redactedText.includes('ghp_'), false);
+  assert.equal(scanned.redactedText.includes('my_custom_secret_token_98765'), false);
+
+  const clean = scanAndRedactApiKeys('Just a normal pasta recipe with olive oil and garlic.');
+  assert.equal(clean.hasSecrets, false);
+  assert.deepEqual(clean.detectedRules, []);
 });

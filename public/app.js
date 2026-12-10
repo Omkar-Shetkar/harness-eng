@@ -23,12 +23,16 @@ const flattenSummary = document.getElementById('flatten-summary');
 const flattenLog = document.getElementById('flatten-log');
 const assistantText = document.getElementById('assistant-text');
 const folderTree = document.getElementById('folder-tree');
+const approvalsPanel = document.getElementById('approvals-panel');
+const approvalsList = document.getElementById('approvals-list');
+const approvalCountPill = document.getElementById('approval-count-pill');
 
 let configData = null;
 let activeEventSource = null;
 let activeJobId = null;
 let inspectTimer = null;
 const toolCallCards = new Map();
+const approvalCards = new Map();
 let totalInputTokens = 0;
 let totalOutputTokens = 0;
 
@@ -88,6 +92,102 @@ function resetRunUI() {
   stepAgent.dataset.state = 'idle';
   stepDone.dataset.state = 'idle';
   statusMessage.textContent = 'Starting...';
+
+  approvalCards.clear();
+  approvalsList.innerHTML = '';
+  approvalsPanel.hidden = true;
+}
+
+function updateApprovalHeader() {
+  const pendingCount = [...approvalCards.values()].filter((c) => c.card.dataset.state === 'pending').length;
+  approvalCountPill.textContent = pendingCount > 0 ? `${pendingCount} pending` : 'Resolved';
+  approvalCountPill.className = pendingCount > 0 ? 'pill amber' : 'pill muted';
+}
+
+function addApprovalCard(evt) {
+  approvalsPanel.hidden = false;
+  if (approvalCards.has(evt.interactionId)) return;
+
+  const card = document.createElement('div');
+  card.className = 'approval-card';
+  card.dataset.state = 'pending';
+
+  const top = document.createElement('div');
+  top.className = 'approval-top';
+
+  const toolBadge = document.createElement('span');
+  toolBadge.className = 'tool-name';
+  toolBadge.dataset.action = 'move';
+  toolBadge.textContent = evt.tool;
+
+  const stateBadge = document.createElement('span');
+  stateBadge.className = 'tool-status running';
+  stateBadge.textContent = 'awaiting approval';
+
+  top.append(toolBadge, stateBadge);
+
+  const reasonEl = document.createElement('div');
+  reasonEl.className = 'approval-reason';
+  reasonEl.textContent = `Reason: ${evt.reason || 'Moving file into Confidential/'}`;
+
+  const argsEl = document.createElement('pre');
+  argsEl.className = 'tool-args';
+  argsEl.textContent = JSON.stringify(evt.arguments || {}, null, 2);
+
+  const actions = document.createElement('div');
+  actions.className = 'approval-actions';
+
+  const approveBtn = document.createElement('button');
+  approveBtn.type = 'button';
+  approveBtn.className = 'approve-btn';
+  approveBtn.textContent = 'Approve Move to Confidential';
+
+  const denyBtn = document.createElement('button');
+  denyBtn.type = 'button';
+  denyBtn.className = 'danger-btn';
+  denyBtn.textContent = 'Deny';
+
+  const sendDecision = async (decision) => {
+    if (!activeJobId) return;
+    approveBtn.disabled = true;
+    denyBtn.disabled = true;
+    try {
+      const res = await fetch(`/api/organize/${encodeURIComponent(activeJobId)}/approve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ interactionId: evt.interactionId, decision }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || 'Failed to submit approval');
+      }
+    } catch (err) {
+      showError(err.message);
+      approveBtn.disabled = false;
+      denyBtn.disabled = false;
+    }
+  };
+
+  approveBtn.addEventListener('click', () => void sendDecision('allow'));
+  denyBtn.addEventListener('click', () => void sendDecision('deny'));
+
+  actions.append(approveBtn, denyBtn);
+  card.append(top, reasonEl, argsEl, actions);
+  approvalsList.appendChild(card);
+
+  approvalCards.set(evt.interactionId, { card, stateBadge, approveBtn, denyBtn });
+  updateApprovalHeader();
+}
+
+function resolveApprovalCard(evt) {
+  const entry = approvalCards.get(evt.interactionId);
+  if (!entry) return;
+  entry.card.dataset.state = evt.allowed ? 'approved' : 'denied';
+  entry.stateBadge.textContent = evt.allowed ? 'approved' : 'denied';
+  entry.stateBadge.className = `tool-status ${evt.allowed ? 'completed' : 'denied'}`;
+  entry.approveBtn.disabled = true;
+  entry.denyBtn.disabled = true;
+  updateApprovalHeader();
 }
 
 function summarizeResult(toolName, result) {
@@ -138,7 +238,11 @@ function upsertToolCard(toolCall) {
     const nameEl = document.createElement('span');
     nameEl.className = 'tool-name';
 
-    title.append(seqEl, nameEl);
+    const guardrailEl = document.createElement('span');
+    guardrailEl.className = 'guardrail-pill';
+    guardrailEl.hidden = true;
+
+    title.append(seqEl, nameEl, guardrailEl);
 
     const meta = document.createElement('div');
     meta.className = 'tool-meta';
@@ -160,7 +264,7 @@ function upsertToolCard(toolCall) {
     card.append(top, argsEl, resultEl);
     toolCallsList.appendChild(card);
 
-    entry = { card, seqEl, nameEl, durationEl, statusEl, argsEl, resultEl };
+    entry = { card, seqEl, nameEl, guardrailEl, durationEl, statusEl, argsEl, resultEl };
     toolCallCards.set(toolCall.id, entry);
   }
 
@@ -168,6 +272,17 @@ function upsertToolCard(toolCall) {
   entry.seqEl.textContent = `#${toolCall.seq}`;
   entry.nameEl.textContent = toolCall.tool;
   entry.nameEl.dataset.action = actionKind(toolCall.tool);
+
+  if (toolCall.guardrail) {
+    entry.guardrailEl.hidden = false;
+    if (toolCall.guardrail.kind === 'blocked') {
+      entry.guardrailEl.className = 'guardrail-pill blocked';
+      entry.guardrailEl.textContent = 'Guardrail Blocked';
+    } else if (toolCall.guardrail.kind === 'redacted') {
+      entry.guardrailEl.className = 'guardrail-pill';
+      entry.guardrailEl.textContent = 'Confidential · Redacted';
+    }
+  }
 
   entry.statusEl.textContent = toolCall.status;
   entry.statusEl.className = `tool-status ${toolCall.status}`;
@@ -181,7 +296,7 @@ function upsertToolCard(toolCall) {
   if (toolCall.error) {
     entry.resultEl.hidden = false;
     entry.resultEl.className = 'tool-result error';
-    entry.resultEl.textContent = `Error: ${toolCall.error}`;
+    entry.resultEl.textContent = toolCall.error;
   } else if (toolCall.result !== null && toolCall.result !== undefined) {
     entry.resultEl.hidden = false;
     entry.resultEl.className = 'tool-result';
@@ -376,7 +491,7 @@ form.addEventListener('submit', async (event) => {
           statusMessage.textContent = evt.message || evt.phase;
           if (evt.phase === 'flatten') {
             stepFlatten.dataset.state = 'active';
-          } else if (evt.phase === 'organizing' || evt.phase === 'verifying') {
+          } else if (evt.phase === 'organizing' || evt.phase === 'verifying' || evt.phase === 'awaiting_approval') {
             stepFlatten.dataset.state = 'done';
             stepAgent.dataset.state = 'active';
           } else if (evt.phase === 'completed') {
@@ -384,6 +499,14 @@ form.addEventListener('submit', async (event) => {
             stepAgent.dataset.state = 'done';
             stepDone.dataset.state = 'done';
           }
+          break;
+
+        case 'approval_required':
+          addApprovalCard(evt);
+          break;
+
+        case 'approval_resolved':
+          resolveApprovalCard(evt);
           break;
 
         case 'flatten_move': {

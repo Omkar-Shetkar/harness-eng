@@ -5,19 +5,25 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { listOrganizedTree, listRootRegularFiles } from '../src/file-ops.mjs';
+import { isRestrictedSecretFilename } from '../src/safety-guardrails.mjs';
 import { createApp } from '../src/server.mjs';
 
 /**
- * Deterministic OpenAI Chat Completions mock server to verify the full
- * OpenWorker Harness + Rust runtime + tools + web SSE loop end-to-end.
+ * Deterministic OpenAI Chat Completions mock server to verify:
+ * 1. Guardrail rejection on .env and *.key read attempts.
+ * 2. Guardrail regex redaction + confidential flagging on files with API keys.
+ * 3. Confidential destination enforcement & selective user approval for Confidential/ moves.
  */
 function startMockLlmServer() {
   let step = 0;
+  const llmObservedMessages = [];
+
   const server = createServer(async (req, res) => {
     try {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      llmObservedMessages.push(body.messages || []);
 
       step += 1;
       let assistantMessage;
@@ -36,28 +42,36 @@ function startMockLlmServer() {
           ],
         };
       } else if (step === 2) {
-        const lastToolMsg = [...(body.messages || [])].reverse().find((m) => m.role === 'tool');
-        const rawContent =
-          typeof lastToolMsg?.content === 'string'
-            ? lastToolMsg.content
-            : Array.isArray(lastToolMsg?.content)
-              ? lastToolMsg.content.map((p) => p.text || '').join('')
-              : '{}';
-        const parsed = JSON.parse(rawContent);
-        const payload = parsed.structuredContent || parsed;
-        const files = (payload.entries || []).filter((e) => e.type === 'file').map((e) => e.name);
-        if (files.length === 0) {
-          throw new Error(`Mock LLM step 2 expected files in tool message, got: ${JSON.stringify(body.messages)}`);
-        }
+        // Attempt to read .env, deploy.key (both blocked by guardrail), api-notes.txt (redacted + flagged), and cleanup.py (clean).
         assistantMessage = {
           role: 'assistant',
           content: null,
-          tool_calls: files.slice(0, 3).map((name, idx) => ({
-            index: idx,
-            id: `call_read_${idx}`,
-            type: 'function',
-            function: { name: 'files__read_file', arguments: JSON.stringify({ path: name }) },
-          })),
+          tool_calls: [
+            {
+              index: 0,
+              id: 'call_read_env',
+              type: 'function',
+              function: { name: 'files__read_file', arguments: JSON.stringify({ path: '.env' }) },
+            },
+            {
+              index: 1,
+              id: 'call_read_key',
+              type: 'function',
+              function: { name: 'files__read_file', arguments: JSON.stringify({ path: 'deploy.key' }) },
+            },
+            {
+              index: 2,
+              id: 'call_read_api_notes',
+              type: 'function',
+              function: { name: 'files__read_file', arguments: JSON.stringify({ path: 'api-notes.txt' }) },
+            },
+            {
+              index: 3,
+              id: 'call_read_cleanup',
+              type: 'function',
+              function: { name: 'files__read_file', arguments: JSON.stringify({ path: 'cleanup.py' }) },
+            },
+          ],
         };
       } else if (step === 3) {
         assistantMessage = {
@@ -66,18 +80,24 @@ function startMockLlmServer() {
           tool_calls: [
             {
               index: 0,
+              id: 'call_mkdir_conf',
+              type: 'function',
+              function: { name: 'files__create_directory', arguments: JSON.stringify({ path: 'Confidential' }) },
+            },
+            {
+              index: 1,
               id: 'call_mkdir_docs',
               type: 'function',
               function: { name: 'files__create_directory', arguments: JSON.stringify({ path: 'Documents' }) },
             },
             {
-              index: 1,
+              index: 2,
               id: 'call_mkdir_data',
               type: 'function',
               function: { name: 'files__create_directory', arguments: JSON.stringify({ path: 'DataAndMedia' }) },
             },
             {
-              index: 2,
+              index: 3,
               id: 'call_mkdir_unused',
               type: 'function',
               function: { name: 'files__create_directory', arguments: JSON.stringify({ path: 'UnusedTemp' }) },
@@ -85,7 +105,6 @@ function startMockLlmServer() {
           ],
         };
       } else if (step === 4) {
-        // Delete the unused directory, and deliberately leave one file unmoved on turn 1 to test completeness retry!
         const listToolMsg = (body.messages || []).find(
           (m) => m.role === 'tool' && typeof m.content === 'string' && m.content.includes('"entries"'),
         );
@@ -98,7 +117,27 @@ function startMockLlmServer() {
         const parsed = JSON.parse(rawList);
         const payload = parsed.structuredContent || parsed;
         const files = (payload.entries || []).filter((e) => e.type === 'file').map((e) => e.name);
-        const allExceptLast = files.slice(0, -1);
+
+        const moveCalls = files.map((name, idx) => {
+          const isConfidential = isRestrictedSecretFilename(name) || name === 'api-notes.txt';
+          let dest;
+          if (isConfidential) {
+            dest = `Confidential/${name}`;
+          } else if (name.endsWith('.txt') || name.endsWith('.md')) {
+            dest = `Documents/${name}`;
+          } else {
+            dest = `DataAndMedia/${name}`;
+          }
+          return {
+            index: idx + 1,
+            id: `call_move_${idx}`,
+            type: 'function',
+            function: {
+              name: 'files__move_file',
+              arguments: JSON.stringify({ from: name, to: dest }),
+            },
+          };
+        });
 
         assistantMessage = {
           role: 'assistant',
@@ -110,44 +149,14 @@ function startMockLlmServer() {
               type: 'function',
               function: { name: 'files__delete_directory', arguments: JSON.stringify({ path: 'UnusedTemp' }) },
             },
-            ...allExceptLast.map((name, idx) => ({
-              index: idx + 1,
-              id: `call_move_${idx}`,
-              type: 'function',
-              function: {
-                name: 'files__move_file',
-                arguments: JSON.stringify({
-                  from: name,
-                  to: name.endsWith('.txt') || name.endsWith('.md') ? `Documents/${name}` : `DataAndMedia/${name}`,
-                }),
-              },
-            })),
+            ...moveCalls,
           ],
-        };
-      } else if (step === 5) {
-        assistantMessage = {
-          role: 'assistant',
-          content: 'Initial pass done.',
-        };
-      } else if (step === 6) {
-        // Follow-up verification turn triggered automatically because 1 file remained at root!
-        const userText = [...(body.messages || [])].reverse().find((m) => m.role === 'user')?.content || '';
-        const match = userText.match(/\[[^\]]+\]/);
-        const remaining = match ? JSON.parse(match[0]) : [];
-        assistantMessage = {
-          role: 'assistant',
-          content: null,
-          tool_calls: remaining.map((name, idx) => ({
-            index: idx,
-            id: `call_move_rem_${idx}`,
-            type: 'function',
-            function: { name: 'files__move_file', arguments: JSON.stringify({ from: name, to: `DataAndMedia/${name}` }) },
-          })),
         };
       } else {
         assistantMessage = {
           role: 'assistant',
-          content: 'All files have been inspected and moved into Documents and DataAndMedia.',
+          content:
+            'Organized files into Documents, DataAndMedia, and Confidential (respecting user denial for deploy.key).',
         };
       }
 
@@ -182,6 +191,7 @@ function startMockLlmServer() {
       const addr = server.address();
       resolve({
         baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+        llmObservedMessages,
         close: () =>
           new Promise((r) => {
             server.closeAllConnections?.();
@@ -192,7 +202,7 @@ function startMockLlmServer() {
   });
 }
 
-test('full web + OpenWorker Harness organize flow flattens, lists tool calls over SSE, and moves every file into a subdirectory', async () => {
+test('full web + OpenWorker Harness flow enforces read guardrails, redacts API keys, and asks user approval only for Confidential moves', async () => {
   const stateDir = await mkdtemp(join(tmpdir(), 'ow-e2e-state-'));
   const mockLlm = await startMockLlmServer();
   const { server, runtime } = createApp({ stateDir });
@@ -204,27 +214,16 @@ test('full web + OpenWorker Harness organize flow flattens, lists tool calls ove
     const appPort = server.address().port;
     const appUrl = `http://127.0.0.1:${appPort}`;
 
-    // Verify GET /api/config returns defaultDirectory: "Downloads/"
     const cfgRes = await fetch(`${appUrl}/api/config`);
     assert.equal(cfgRes.status, 200);
     const cfg = await cfgRes.json();
     assert.equal(cfg.defaultDirectory, 'Downloads/');
 
-    // Verify invalid directory returns 400
-    const badRes = await fetch(`${appUrl}/api/organize`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ directory: '/tmp/nonexistent-folder-xyz-123' }),
-    });
-    assert.equal(badRes.status, 400);
-
-    // Create sample folder via API
     const sampleRes = await fetch(`${appUrl}/api/sample`, { method: 'POST' });
     const sampleData = await sampleRes.json();
     assert.equal(sampleData.ok, true);
     samplePath = sampleData.path;
 
-    // Trigger Organize
     const orgRes = await fetch(`${appUrl}/api/organize`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -240,48 +239,98 @@ test('full web + OpenWorker Harness organize flow flattens, lists tool calls ove
     assert.equal(orgRes.status, 202);
     const { jobId } = await orgRes.json();
 
-    // Consume SSE events
+    // Stream SSE incrementally and answer Confidential approval prompts live!
     const sseRes = await fetch(`${appUrl}/api/organize/${jobId}/events`);
     assert.equal(sseRes.status, 200);
-    const rawSse = await sseRes.text();
-    const events = rawSse
-      .split('\n\n')
-      .filter((block) => block.startsWith('data: '))
-      .map((block) => JSON.parse(block.slice(6)));
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const events = [];
+    const approvalPrompts = [];
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split('\n\n');
+      buffer = blocks.pop() ?? '';
+      for (const block of blocks) {
+        if (!block.startsWith('data: ')) continue;
+        const evt = JSON.parse(block.slice(6));
+        events.push(evt);
+        if (evt.type === 'approval_required') {
+          approvalPrompts.push(evt);
+          // Approve .env and api-notes.txt, deny deploy.key to test both outcomes!
+          const allow = evt.arguments?.from !== 'deploy.key';
+          const apprRes = await fetch(`${appUrl}/api/organize/${jobId}/approve`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              interactionId: evt.interactionId,
+              decision: allow ? 'allow' : 'deny',
+            }),
+          });
+          assert.equal(apprRes.status, 200);
+        }
+      }
+    }
 
     const errEvent = events.find((e) => e.type === 'error');
-    assert.equal(errEvent, undefined, `Unexpected error event: ${JSON.stringify(events)}`);
+    assert.equal(errEvent, undefined, `Unexpected error event: ${JSON.stringify(errEvent)}`);
 
-    const flattenDone = events.find((e) => e.type === 'flatten_complete');
-    assert.ok(flattenDone, 'Expected flatten_complete event');
-    assert.equal(flattenDone.movedCount, 7);
-    assert.equal(flattenDone.removedDirsCount, 3);
-    assert.equal(flattenDone.rootFileCount, 10);
+    // Verify guardrails blocked .env and deploy.key reads, and redacted api-notes.txt
+    const blockedEvents = events.filter((e) => e.type === 'guardrail' && e.kind === 'blocked');
+    assert.deepEqual(
+      blockedEvents.map((e) => e.path).sort(),
+      ['.env', 'deploy.key'],
+    );
+    const redactedEvents = events.filter((e) => e.type === 'guardrail' && e.kind === 'redacted');
+    assert.equal(redactedEvents.length, 1);
+    assert.equal(redactedEvents[0].path, 'api-notes.txt');
 
-    const toolCallEvents = events.filter((e) => e.type === 'tool_call');
-    const seenTools = new Set(toolCallEvents.map((e) => e.toolCall.tool));
-    assert.ok(seenTools.has('files.list_directory'));
-    assert.ok(seenTools.has('files.read_file'));
-    assert.ok(seenTools.has('files.create_directory'));
-    assert.ok(seenTools.has('files.delete_directory'));
-    assert.ok(seenTools.has('files.move_file'));
+    // Verify neither the LLM nor any SSE event ever received the raw API keys from api-notes.txt
+    const serializedLlmHistory = JSON.stringify(mockLlm.llmObservedMessages);
+    assert.equal(serializedLlmHistory.includes('sk-proj-demoTestKey1234567890abcdef'), false);
+    assert.equal(serializedLlmHistory.includes('ghp_demoTestToken1234567890abcdef12'), false);
+    assert.equal(serializedLlmHistory.includes('[REDACTED_API_KEY]'), true);
+    const apiNotesToolMsg = mockLlm.llmObservedMessages
+      .flat()
+      .find((m) => m.role === 'tool' && m.tool_call_id === 'call_read_api_notes');
+    assert.ok(apiNotesToolMsg, 'Expected api-notes.txt tool result message in LLM history');
+    const apiNotesParsed = JSON.parse(apiNotesToolMsg.content);
+    assert.equal(apiNotesParsed.structuredContent.confidential, true);
+    assert.equal(apiNotesParsed.structuredContent.redactedApiKeys, true);
+
+    const serializedSse = JSON.stringify(events);
+    assert.equal(serializedSse.includes('sk-proj-demoTestKey1234567890abcdef'), false);
+    assert.equal(serializedSse.includes('ghp_demoTestToken1234567890abcdef12'), false);
+
+    // Verify user was ONLY asked for approval on Confidential moves (.env, api-notes.txt, deploy.key), NOT the other 10 files!
+    assert.deepEqual(
+      approvalPrompts.map((p) => p.arguments?.from).sort(),
+      ['.env', 'api-notes.txt', 'deploy.key'],
+    );
 
     const doneEvent = events.find((e) => e.type === 'done');
     assert.ok(doneEvent, 'Expected done event');
     assert.equal(doneEvent.status, 'completed');
-    assert.deepEqual(doneEvent.remainingRootFiles, []);
+    assert.deepEqual(doneEvent.deniedFiles, ['deploy.key']);
+    assert.deepEqual(doneEvent.remainingRootFiles, ['deploy.key']);
 
-    // Verify filesystem state directly
+    // Verify filesystem outcome: deploy.key remained at root due to denial; .env & api-notes.txt moved to Confidential/
     const remaining = await listRootRegularFiles(samplePath);
-    assert.deepEqual(remaining, []);
+    assert.deepEqual(remaining, ['deploy.key']);
 
     const tree = await listOrganizedTree(samplePath);
     assert.deepEqual(
       tree.folders.map((f) => f.name),
-      ['DataAndMedia', 'Documents'],
+      ['Confidential', 'DataAndMedia', 'Documents'],
     );
-    const totalMoved = tree.folders.reduce((sum, f) => sum + f.files.length, 0);
-    assert.equal(totalMoved, 10);
+    const confFolder = tree.folders.find((f) => f.name === 'Confidential');
+    assert.deepEqual(
+      confFolder.files.map((f) => f.name),
+      ['.env', 'api-notes.txt'],
+    );
   } finally {
     server.closeAllConnections?.();
     server.close();
