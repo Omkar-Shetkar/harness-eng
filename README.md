@@ -23,3 +23,10 @@ If a file name is .env or ends in .key, reject any tool call to read the file co
 For all other files, use come appropriate regular expressions to check if they contain API keys; if so, flag the file as confidential and redact every API key before the LLM sees it. 
 The confidential files described here should be moved to a Confidential subfolder (create it if needed); but have the agent ask me for approval before moving any file into Confidential.
 ```
+
+- Using memory
+```text
+Use the openworker-harness-builder skill to add memory to the app. 
+If there is more than one reasonable way to organize the files, ask me 1-2 multiple-choice questions in the web app to get my preference. 
+Save my answer in memory, and next time use my saved preferences or choose a sensible default for ambiguous files without asking again.
+```
