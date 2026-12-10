@@ -288,6 +288,10 @@ function resolveQuestionCard(evt) {
       btn.classList.add('selected');
     }
   }
+  if (memoryItems.size === 0) {
+    memoryList.className = 'memory-list empty-state';
+    memoryList.textContent = 'Preference answered — waiting for agent to save it to memory...';
+  }
   updateQuestionHeader();
 }
 

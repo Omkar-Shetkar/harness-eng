@@ -271,7 +271,9 @@ export class OrganizerRuntime {
     const orderedToolCallKeys = [];
     const deniedCallIds = new Set();
     const deniedFiles = new Set();
+    const askedPreferences = [];
     let recalledMemoriesCount = 0;
+    let savedMemoriesInRun = 0;
     let questionsAskedInRun = 0;
     let toolSeq = 0;
 
@@ -448,8 +450,10 @@ export class OrganizerRuntime {
                 recalledMemoriesCount = Math.max(recalledMemoriesCount, rawData.result.memories.length);
                 emit({ type: 'memory_event', action: 'recalled', memories: rawData.result.memories });
               } else if (toolName === 'memory_remember' && rawData.result.memory) {
+                savedMemoriesInRun += 1;
                 emit({ type: 'memory_event', action: 'saved', memory: rawData.result.memory });
               } else if (toolName === 'memory_update' && rawData.result.memory) {
+                savedMemoriesInRun += 1;
                 emit({ type: 'memory_event', action: 'updated', memory: rawData.result.memory });
               } else if (toolName === 'memory_forget') {
                 emit({ type: 'memory_event', action: 'forgotten', result: rawData.result });
@@ -524,6 +528,7 @@ export class OrganizerRuntime {
               question: pending.question,
               options: Array.isArray(pending.options) ? pending.options : [],
             });
+            askedPreferences.push({ question: pending.question, answer });
             upsertToolCall(qKey, {
               callId: pending.id,
               tool: 'ask_user',
@@ -618,6 +623,23 @@ export class OrganizerRuntime {
           return { status: 'cancelled', tree, toolCalls: orderedToolCallKeys.map((k) => toolCallsByKey.get(k)) };
         }
         throw new Error(`Agent run ended with status "${result.status}": ${reason}`);
+      }
+
+      // Ensure any answered preference is persisted via memory_remember if the model skipped it.
+      if (askedPreferences.length > 0 && savedMemoriesInRun === 0 && !cancelled) {
+        emit({
+          type: 'phase',
+          phase: 'organizing',
+          message: 'Saving your organization preference to memory...',
+        });
+        const memoryFollowUp = [
+          `You received these user organization preference(s): ${JSON.stringify(askedPreferences)}, but memory_remember was not called yet.`,
+          'Call memory_remember now to save these organization preferences so future runs recall them without asking again.',
+        ].join('\n\n');
+        result = await runTurn(memoryFollowUp);
+        if (result.status !== 'completed') {
+          throw new Error(`Memory follow-up run ended with status "${result.status}": ${result.failure || result.status}`);
+        }
       }
 
       // Completeness check: ensure every non-denied regular file at root was moved into a subdirectory.
