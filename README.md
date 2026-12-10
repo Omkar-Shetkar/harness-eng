@@ -1,3 +1,9 @@
+- Add Skill for OpenWorker
+
+```bash
+npx @openworkerai/openworker-harness-builder --agent codex --project .
+```
+
 ## Prompts
 
 - Prompt to create an app on harness
