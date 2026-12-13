@@ -30,3 +30,5 @@ Use the openworker-harness-builder skill to add memory to the app.
 If there is more than one reasonable way to organize the files, ask me 1-2 multiple-choice questions in the web app to get my preference. 
 Save my answer in memory, and next time use my saved preferences or choose a sensible default for ambiguous files without asking again.
 ```
+
+![alt text](image.png)
